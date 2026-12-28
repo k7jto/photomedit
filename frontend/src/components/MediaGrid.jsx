@@ -1,170 +1,215 @@
-import React, { useState, useEffect, useRef } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
-import { getMedia, getThumbnailUrl, downloadMedia, uploadFiles } from '../services/api'
-import { useMediaCache } from '../contexts/MediaCacheContext'
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
+import { getMedia, getThumbnailUrl, downloadMedia } from '../services/api';
+import { useMediaCache } from '../contexts/MediaCacheContext';
+
+const PAGE_SIZE = 100;
 
 function MediaGrid() {
-  const [media, setMedia] = useState([])
-  const [loading, setLoading] = useState(true)
-  const [reviewStatus, setReviewStatus] = useState('unreviewed')
-  const [showUpload, setShowUpload] = useState(false)
-  const [uploadName, setUploadName] = useState('')
-  const [selectedFiles, setSelectedFiles] = useState([])
-  const [uploading, setUploading] = useState(false)
-  const [uploadSuccess, setUploadSuccess] = useState('')
-  const navigate = useNavigate()
-  const { libraryId, folderId } = useParams()
-  const { getCachedMedia, setCachedMedia } = useMediaCache()
-  const isNavigatingBackRef = useRef(false)
+  const navigate = useNavigate();
+  const { libraryId, folderId } = useParams();
+  const { getCachedMedia, setCachedMedia } = useMediaCache();
+
+  // Pagination / loading state
+  const [media, setMedia] = useState([]);
+  const [loadedCount, setLoadedCount] = useState(0);
+  const [hasMore, setHasMore] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);      // appending next page
+  const [initialLoading, setInitialLoading] = useState(true);  // first page for current location
+  const [reviewStatus, setReviewStatus] = useState('unreviewed');
+
+  // Guards against stale/out-of-order responses and stale observer callbacks
+  const latestRequestId = useRef(0);
+  const locationKeyRef = useRef('');
+  const mediaRef = useRef([]);
+  const sentinelRef = useRef(null);
+
+  const getFolder = useCallback(() => {
+    return folderId ? folderId.replace(`${libraryId}|`, '') : '';
+  }, [folderId, libraryId]);
+
+  const getLocationKey = useCallback((libId, folder, status) => {
+    return `${libId}|${folder || ''}|${status}`;
+  }, []);
 
   useEffect(() => {
-    // Only load media if we have an auth token
-    const token = sessionStorage.getItem('authToken')
-    if (!token) return
-    
-    // Check if we're navigating back (cache exists)
-    const folder = folderId ? folderId.replace(`${libraryId}|`, '') : ''
-    const cached = getCachedMedia(libraryId, folder, reviewStatus)
-    
-    if (cached && isNavigatingBackRef.current) {
-      // Use cached data immediately
-      setMedia(cached)
-      setLoading(false)
-      isNavigatingBackRef.current = false
-      
-      // Do background refresh to sync with server
-      loadMedia(true)
-    } else {
-      // Normal load
-      loadMedia()
-    }
-  }, [libraryId, folderId, reviewStatus])
+    mediaRef.current = media;
+  }, [media]);
 
-  const loadMedia = async (background = false) => {
-    if (!libraryId) return
-    
-    if (!background) {
-      setLoading(true)
-    }
-    
+  // Stable ref so cache updates don't retrigger the location effect (which would cause flashing).
+  const getCachedMediaRef = useRef(getCachedMedia);
+  useEffect(() => { getCachedMediaRef.current = getCachedMedia; }, [getCachedMedia]);
+  const loadMediaRef = useRef(null);
+
+  // Load a page of media items. When `background` is true this is a cache refresh
+  // and must not toggle initialLoading/loadingMore or replace visible content on error.
+  const loadMedia = useCallback(async ({ background = false } = {}) => {
+    if (!libraryId) return;
+    const requestId = ++latestRequestId.current;
+    const folder = getFolder();
+    const locationKey = getLocationKey(libraryId, folder, reviewStatus);
+    locationKeyRef.current = locationKey;
+
     try {
-      const folder = folderId ? folderId.replace(`${libraryId}|`, '') : ''
-      const response = await getMedia(libraryId, folder, reviewStatus)
-      setMedia(response.data)
-      // Update cache
-      setCachedMedia(libraryId, folder, reviewStatus, response.data)
+      const response = await getMedia(libraryId, folder, reviewStatus, PAGE_SIZE, 0);
+      const newItems = Array.isArray(response.data) ? response.data : [];
+      // Ignore stale responses (fast navigation / superseded refresh)
+      if (requestId !== latestRequestId.current) return;
+      if (locationKeyRef.current !== locationKey) return;
+
+      setMedia(newItems);
+      mediaRef.current = newItems;
+      setLoadedCount(newItems.length);
+      setHasMore(newItems.length === PAGE_SIZE);
+      setCachedMedia(libraryId, folder, reviewStatus, newItems);
+      if (!background && requestId === latestRequestId.current) {
+        setInitialLoading(false);
+      }
     } catch (err) {
-      console.error('Failed to load media:', err)
+      if (!background && requestId === latestRequestId.current) {
+        console.error('Failed to load media:', err);
+        setMedia([]);
+        mediaRef.current = [];
+        setLoadedCount(0);
+        setHasMore(false);
+        setInitialLoading(false);
+      }
     } finally {
-      if (!background) {
-        setLoading(false)
+      // Background cache refreshes never toggle initialLoading (no flash).
+    }
+  }, [libraryId, reviewStatus, getFolder, getLocationKey, setCachedMedia]);
+
+  loadMediaRef.current = loadMedia;
+
+  // Reset pagination whenever navigation parameters change
+  useEffect(() => {
+    const folder = getFolder();
+    const locationKey = getLocationKey(libraryId, folder, reviewStatus);
+    locationKeyRef.current = locationKey;
+    latestRequestId.current += 1; // invalidate in-flight responses
+
+    setLoadedCount(0);
+    setHasMore(false);
+    setLoadingMore(false);
+
+    const cached = getCachedMediaRef.current(libraryId, folder, reviewStatus);
+    if (cached && Array.isArray(cached)) {
+      // Seed from cache (e.g. navigating back from MediaDetail) without flashing a loader.
+      setMedia(cached);
+      mediaRef.current = cached;
+      setLoadedCount(cached.length);
+      setHasMore(cached.length > 0 && cached.length % PAGE_SIZE === 0);
+      setInitialLoading(false);
+      // Background refresh to sync with server — content already visible, no flash.
+      loadMediaRef.current?.({ background: true });
+    } else {
+      setMedia([]);
+      mediaRef.current = [];
+      setInitialLoading(true);
+      loadMediaRef.current?.({ background: false });
+    }
+  }, [libraryId, folderId, reviewStatus, getFolder, getLocationKey]);
+
+  // Load more handler (button or sentinel) — appends the next page
+  const handleLoadMore = useCallback(async () => {
+    if (!libraryId || !hasMore || loadingMore || initialLoading) return;
+    const folder = getFolder();
+    const locationKey = getLocationKey(libraryId, folder, reviewStatus);
+    if (locationKeyRef.current !== locationKey) return;
+
+    const offset = mediaRef.current.length;
+    setLoadingMore(true);
+    try {
+      const response = await getMedia(libraryId, folder, reviewStatus, PAGE_SIZE, offset);
+      const newItems = Array.isArray(response.data) ? response.data : [];
+      // Bail if navigation/filter changed while request was in flight
+      if (locationKeyRef.current !== locationKey) return;
+
+      setMedia(prev => [...prev, ...newItems]);
+      const merged = [...mediaRef.current, ...newItems];
+      mediaRef.current = merged;
+      setCachedMedia(libraryId, folder, reviewStatus, merged);
+      setLoadedCount(prev => prev + newItems.length);
+      setHasMore(newItems.length === PAGE_SIZE);
+    } catch (err) {
+      if (locationKeyRef.current === locationKey) {
+        console.error('Failed to load more media:', err);
+      }
+    } finally {
+      if (locationKeyRef.current === locationKey) {
+        setLoadingMore(false);
       }
     }
-  }
+  }, [libraryId, hasMore, loadingMore, initialLoading, reviewStatus, getFolder, getLocationKey, setCachedMedia]);
 
   const handleMediaClick = (mediaId) => {
-    // Mark that we're navigating forward (not back)
-    isNavigatingBackRef.current = false
-    // Pass context to MediaDetail so it can update cache
-    const folder = folderId ? folderId.replace(`${libraryId}|`, '') : ''
-    navigate(`/media/${encodeURIComponent(mediaId)}`, {
-      state: {
-        libraryId,
-        folderId: folder,
-        reviewStatus
-      }
-    })
-  }
-  
-  // Listen for browser back button
-  useEffect(() => {
-    const handlePopState = () => {
-      isNavigatingBackRef.current = true
-    }
-    window.addEventListener('popstate', handlePopState)
-    return () => window.removeEventListener('popstate', handlePopState)
-  }, [])
-
-  if (loading) {
-    return <div>Loading...</div>
-  }
+    navigate(`/media/${encodeURIComponent(mediaId)}`);
+  };
 
   const handleDownload = async (scope) => {
-    if (!libraryId) return
-    
+    if (!libraryId) return;
+
     try {
-      const folder = folderId ? folderId.replace(`${libraryId}|`, '') : ''
-      const response = await downloadMedia(libraryId, scope, folder)
-      
+      const folder = getFolder();
+      const response = await downloadMedia(libraryId, scope, folder);
+
       // Create blob URL and trigger download
-      const blob = new Blob([response.data], { type: 'application/zip' })
-      const url = window.URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = `download-${scope}-${Date.now()}.zip`
-      document.body.appendChild(link)
-      link.click()
-      document.body.removeChild(link)
-      window.URL.revokeObjectURL(url)
+      const blob = new Blob([response.data], { type: 'application/zip' });
+      const url = window.URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `download-${scope}-${Date.now()}.zip`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.URL.revokeObjectURL(url);
     } catch (err) {
-      alert(err.response?.data?.message || 'Download failed')
+      alert(err.response?.data?.message || 'Download failed');
     }
-  }
+  };
 
-  const handleFileSelect = (e) => {
-    const files = Array.from(e.target.files)
-    setSelectedFiles(files)
-  }
+  // Render loader or "Load more" button when appropriate
+  const renderBottomBar = () => {
+    if (initialLoading) return null;
+    if (media.length === 0) return null;
+    if (loadingMore) {
+      return <div style={{ textAlign: 'center', padding: '1rem' }}>Loading more...</div>;
+    }
+    if (!hasMore) return null;
+    return (
+      <div style={{ textAlign: 'center', padding: '1rem' }}>
+        <button
+          onClick={handleLoadMore}
+          disabled={loadingMore || !hasMore}
+          style={{
+            padding: '0.5rem 1rem',
+            fontSize: '1rem',
+            cursor: loadingMore ? 'not-allowed' : 'pointer'
+          }}
+        >
+          Load more
+        </button>
+      </div>
+    );
+  };
 
-  const handleUpload = async (e) => {
-    e.preventDefault()
-    
-    if (selectedFiles.length === 0) {
-      alert('Please select files to upload')
-      return
-    }
-    
-    // Always require batch name (always uploading to root)
-    if (!uploadName.trim()) {
-      setUploadSuccess('')
-      return
-    }
-    
-    setUploading(true)
-    setUploadSuccess('')
-    
-    try {
-      // Always upload to root (Home) - create new batch folder
-      // Ensure libraryId is valid
-      if (!libraryId) {
-        setUploadSuccess('')
-        setUploading(false)
-        return
-      }
-      // Always pass empty folder to upload to root
-      const response = await uploadFiles(uploadName, selectedFiles, libraryId, '')
-      setShowUpload(false)
-      setUploadName('')
-      setSelectedFiles([])
-      
-      // Get the batch folder name from response
-      const batchFolderName = response.data.targetDirectory || uploadName
-      
-      // Navigate to the newly created batch folder
-      if (batchFolderName) {
-        const batchFolderId = `${libraryId}|${batchFolderName}`
-        navigate(`/${libraryId}/folder/${encodeURIComponent(batchFolderId)}`)
-      } else {
-        // Fallback: just reload if we can't determine folder
-        loadMedia()
-      }
-    } catch (err) {
-      setUploadSuccess('')
-      // Show error inline - could add error state if needed
-    } finally {
-      setUploading(false)
-    }
-  }
+  // Infinite scroll sentinel. Depends on handleLoadMore so it never uses a stale closure.
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    if (!sentinel) return;
+    if (initialLoading || loadingMore || !hasMore || media.length === 0) return;
+
+    const observer = new IntersectionObserver(
+      entries => {
+        if (entries[0].isIntersecting) {
+          handleLoadMore();
+        }
+      },
+      { rootMargin: '200px', threshold: 0 }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [handleLoadMore, initialLoading, loadingMore, hasMore, media.length]);
 
   return (
     <div className="pm-content">
@@ -176,21 +221,21 @@ function MediaGrid() {
               <span
                 className={`pm-pill ${reviewStatus === 'unreviewed' ? 'pm-pill-active' : ''}`}
                 onClick={() => setReviewStatus('unreviewed')}
-                style={{cursor: 'pointer'}}
+                style={{ cursor: 'pointer' }}
               >
                 Unreviewed
               </span>
               <span
                 className={`pm-pill ${reviewStatus === 'reviewed' ? 'pm-pill-active' : ''}`}
                 onClick={() => setReviewStatus('reviewed')}
-                style={{cursor: 'pointer'}}
+                style={{ cursor: 'pointer' }}
               >
                 Reviewed
               </span>
               <span
                 className={`pm-pill ${reviewStatus === 'all' ? 'pm-pill-active' : ''}`}
                 onClick={() => setReviewStatus('all')}
-                style={{cursor: 'pointer'}}
+                style={{ cursor: 'pointer' }}
               >
                 All
               </span>
@@ -199,16 +244,9 @@ function MediaGrid() {
         </div>
         <div className="pm-toolbar-right">
           <button
-            className="pm-button pm-button-primary"
-            onClick={() => setShowUpload(!showUpload)}
-            style={{marginRight: '0.5rem'}}
-          >
-            {showUpload ? 'Cancel Upload' : '+ Upload'}
-          </button>
-          <button
             className="pm-button pm-button-ghost"
             onClick={() => handleDownload('all')}
-            style={{marginRight: '0.5rem'}}
+            style={{ marginRight: '0.5rem' }}
           >
             Download All
           </button>
@@ -221,106 +259,6 @@ function MediaGrid() {
         </div>
       </div>
 
-      {uploadSuccess && (
-        <div style={{
-          padding: '0.75rem 1rem',
-          marginBottom: '1rem',
-          background: 'rgba(34, 197, 94, 0.1)',
-          border: '1px solid var(--pm-success)',
-          borderRadius: 'var(--pm-radius-sm)',
-          color: 'var(--pm-success)'
-        }}>
-          {uploadSuccess}
-        </div>
-      )}
-
-      {showUpload && (
-        <div className="pm-form-card" style={{marginBottom: '1.5rem', padding: '1.5rem'}}>
-          <h3 style={{marginTop: 0}}>Create New Batch</h3>
-          <p style={{color: 'var(--pm-text-muted)', fontSize: '0.875rem', marginBottom: '1rem'}}>
-            Upload files to create a new batch folder in Home. You'll be taken to the new batch after upload.
-          </p>
-          <form onSubmit={handleUpload}>
-            <div className="pm-field" style={{marginBottom: '1rem'}}>
-              <div className="pm-field-label">Batch Name</div>
-              <input
-                className="pm-input"
-                type="text"
-                value={uploadName}
-                onChange={(e) => setUploadName(e.target.value)}
-                placeholder="Enter batch name (e.g., batch3)"
-                maxLength={100}
-                required
-              />
-              <div style={{fontSize: '0.75rem', color: 'var(--pm-text-muted)', marginTop: '0.25rem'}}>
-                A new batch folder will be created in Home with this name
-              </div>
-            </div>
-            <div className="pm-field" style={{marginBottom: '1rem'}}>
-              <div className="pm-field-label">Select Files</div>
-              <input
-                type="file"
-                multiple
-                accept="image/*,video/*"
-                onChange={handleFileSelect}
-                style={{display: 'none'}}
-                id="upload-file-input"
-              />
-              <label
-                htmlFor="upload-file-input"
-                className="pm-button pm-button-ghost"
-                style={{
-                  display: 'inline-block',
-                  cursor: 'pointer',
-                  padding: '0.75rem 1.5rem',
-                  border: '2px dashed var(--pm-border-soft)',
-                  borderRadius: 'var(--pm-radius-md)',
-                  textAlign: 'center',
-                  width: '100%'
-                }}
-              >
-                {selectedFiles.length > 0
-                  ? `${selectedFiles.length} file(s) selected`
-                  : 'Click to select files'}
-              </label>
-              {selectedFiles.length > 0 && (
-                <div style={{marginTop: '0.5rem', fontSize: '0.875rem', color: 'var(--pm-text-muted)'}}>
-                  {selectedFiles.slice(0, 5).map((f, i) => (
-                    <div key={i}>{f.name} ({(f.size / 1024 / 1024).toFixed(2)} MB)</div>
-                  ))}
-                  {selectedFiles.length > 5 && <div>... and {selectedFiles.length - 5} more</div>}
-                </div>
-              )}
-            </div>
-            <div style={{display: 'flex', gap: '0.5rem'}}>
-              <button
-                type="submit"
-                className="pm-button pm-button-primary"
-                disabled={uploading || selectedFiles.length === 0 || !uploadName.trim()}
-              >
-                {uploading ? 'Uploading...' : 'Upload Files'}
-              </button>
-              {!uploadName.trim() && (
-                <div style={{fontSize: '0.875rem', color: 'var(--pm-error)', marginTop: '0.5rem'}}>
-                  Please enter a batch name to create a new batch folder
-                </div>
-              )}
-              <button
-                type="button"
-                className="pm-button pm-button-ghost"
-                onClick={() => {
-                  setShowUpload(false)
-                  setUploadName('')
-                  setSelectedFiles([])
-                }}
-              >
-                Cancel
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-      
       <div className="pm-media-grid-wrap">
         <div className="pm-media-grid">
           {media.map(item => (
@@ -329,32 +267,31 @@ function MediaGrid() {
               className="pm-media-card"
               onClick={() => handleMediaClick(item.id)}
             >
-              <div className="pm-media-thumb-wrap">
-                <img 
-                  src={getThumbnailUrl(item.id)} 
-                  alt={item.filename} 
-                  className="pm-media-thumb"
-                  onError={(e) => {
-                    // Hide the broken image and show the placeholder inside the wrapper
-                    e.currentTarget.style.display = 'none'
-                    const placeholder = e.currentTarget.parentElement?.querySelector('.media-placeholder')
-                    if (placeholder) placeholder.style.display = 'flex'
-                  }}
-                />
-                <div
-                  className="media-placeholder"
-                  style={{
-                    display: 'none',
-                    width: '100%',
-                    height: '100%',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    background: 'var(--pm-surface)',
-                    color: 'var(--pm-text-muted)'
-                  }}
-                >
-                  No thumbnail
-                </div>
+              <img
+                src={getThumbnailUrl(item.id)}
+                alt={item.filename}
+                className="pm-media-thumb"
+                loading="lazy"
+                decoding="async"
+                onError={(e) => {
+                  e.target.style.display = 'none';
+                  e.target.nextSibling.style.display = 'flex';
+                }}
+              />
+              <div
+                className="media-placeholder"
+                style={{
+                  display: 'none',
+                  width: '100%',
+                  aspectRatio: 'auto',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  background: 'var(--pm-surface)',
+                  color: 'var(--pm-text-muted)',
+                  minHeight: '120px'
+                }}
+              >
+                No thumbnail
               </div>
               {item.mediaType === 'video' && (
                 <div className="pm-media-type-badge">VIDEO</div>
@@ -372,13 +309,41 @@ function MediaGrid() {
               </div>
             </div>
           ))}
+
+          {initialLoading && (
+            <div
+              style={{
+                textAlign: 'center',
+                padding: '3rem',
+                color: 'var(--pm-text-muted)'
+              }}
+            >
+              Loading...
+            </div>
+          )}
+
+          {!initialLoading && media.length === 0 && (
+            <div
+              style={{
+                textAlign: 'center',
+                padding: '3rem',
+                color: 'var(--pm-text-muted)'
+              }}
+            >
+              No media files found
+            </div>
+          )}
         </div>
-        {media.length === 0 && (
-          <div style={{textAlign: 'center', padding: '3rem', color: 'var(--pm-text-muted)'}}>No media files found</div>
-        )}
+
+        {/* Bottom bar with Load More button */}
+        {renderBottomBar()}
+
+        {/* Sentinel element for IntersectionObserver */}
+        <div ref={sentinelRef} style={{ height: '1px' }} />
+
       </div>
     </div>
-  )
+  );
 }
 
-export default MediaGrid
+export default MediaGrid;

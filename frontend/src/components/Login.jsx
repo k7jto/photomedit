@@ -20,14 +20,14 @@ function Login() {
 
     try {
       const data = await login(username, password, mfaToken || null)
-      
+
       // Check if MFA is required
       if (data.mfaRequired) {
         setMfaRequired(true)
         setLoading(false)
         return
       }
-      
+
       sessionStorage.setItem('authToken', data.token)
       setAuthToken(data.token)
       navigate('/')
@@ -90,9 +90,9 @@ function Login() {
           {loading ? 'Logging in...' : mfaRequired ? 'Verify MFA' : 'Login'}
         </button>
         <div style={{marginTop: '1rem', textAlign: 'center'}}>
-          <button 
-            type="button" 
-            className="button secondary" 
+          <button
+            type="button"
+            className="button secondary"
             onClick={() => navigate('/forgot-password')}
             style={{fontSize: '0.875rem'}}
           >
@@ -105,4 +105,3 @@ function Login() {
 }
 
 export default Login
-

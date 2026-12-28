@@ -24,7 +24,7 @@ class MediaUpdateRequest(BaseModel):
     reviewStatus: Optional[Literal['unreviewed', 'reviewed']] = None
     correctionNeeded: Optional[bool] = None
     correctionNotes: Optional[str] = None
-    
+
     @field_validator('locationCoords')
     @classmethod
     def validate_coords(cls, v):

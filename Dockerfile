@@ -1,71 +1,42 @@
 # Multi-stage build for PhotoMedit
 
 # Stage 1: Build frontend
-FROM node:18-alpine AS frontend-builder
+FROM node:20-alpine AS frontend-builder
 
 WORKDIR /app/frontend
 
 COPY frontend/package.json frontend/package-lock.json* ./
-RUN npm install --production=false
+RUN npm install
 
 COPY frontend/ .
 RUN npm run build
 
-# Clean up node_modules to reduce size
-RUN rm -rf node_modules
-
 # Stage 2: Python backend with dependencies
-FROM python:3.11-slim
+FROM python:3.12-slim
 
-# Install system dependencies and clean up in same layer
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Install system dependencies
+RUN apt-get update && apt-get install -y \
     exiftool \
     ffmpeg \
     libmagic1 \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/* \
-    && rm -rf /tmp/* \
-    && rm -rf /var/tmp/*
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 # Copy requirements and install Python dependencies
 COPY requirements.txt .
-RUN pip install --no-cache-dir --no-compile -r requirements.txt \
-    && find /usr/local/lib/python3.11 -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true \
-    && find /usr/local/lib/python3.11 -type f -name "*.pyc" -delete 2>/dev/null || true
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy backend code
 COPY backend/ ./backend/
 COPY wsgi.py ./
-COPY config.yaml ./
+COPY config.example.yaml ./config.yaml
 
 # Copy built frontend from builder stage
 COPY --from=frontend-builder /app/frontend/build ./frontend/build
 
-# Create directories for data (these will be volumes, but create for safety)
-RUN mkdir -p /data/photos /data/archive /data/thumbnails /data/uploads /data/database
-
-# Create a non-root user for running the application
-# Default to UID 1000 (common for first user on Linux systems)
-# Set RUN_AS_ROOT=1 to skip user creation and run as root
-ARG PUID=1000
-ARG PGID=1000
-ARG RUN_AS_ROOT=0
-
-RUN if [ "${RUN_AS_ROOT}" != "1" ]; then \
-        groupadd -g ${PGID} photomedit 2>/dev/null || true && \
-        useradd -u ${PUID} -g ${PGID} -s /bin/bash -m photomedit 2>/dev/null || true && \
-        chown -R photomedit:photomedit /app /data 2>/dev/null || true && \
-        echo "Created photomedit user (UID ${PUID}, GID ${PGID})"; \
-    else \
-        echo "Running as root (RUN_AS_ROOT=1)"; \
-    fi
-
-# Switch to non-root user only if not running as root
-# Dockerfile USER doesn't support variables, so we'll handle this in entrypoint
-# For now, default to root to avoid breaking existing deployments
-# USER photomedit
+# Create directories for data
+RUN mkdir -p /data/pictures /data/photos /data/archive /data/uploads /data/thumbnails
 
 # Expose port
 EXPOSE 4750

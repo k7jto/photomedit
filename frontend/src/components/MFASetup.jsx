@@ -22,11 +22,19 @@ function MFASetup() {
       const response = await setupMFA()
       setQrCode(response.data.qrCode)
       setSecret(response.data.secret)
-      setMfaEnabled(response.data.qrCode !== null) // If we get a QR code, MFA is being set up
+      // setMfaEnabled(response.data.qrCode !== null) // If we get a QR code, MFA is being set up
+      // If /mfa/setup returns a QR code, we are in "setup" mode.
+      // Only mark enabled after a successful /mfa/verify.
+      setMfaEnabled(false)
+      setShowDisable(false)
+      setError('')
     } catch (err) {
       // If MFA is already enabled, we might get an error
       if (err.response?.status === 400) {
         setMfaEnabled(true)
+      }
+      else {
+        setError(err.response?.data?.message || 'Failed to load MFA setup')
       }
     }
   }

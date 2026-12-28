@@ -1,6 +1,10 @@
 """Database module for PhotoMedit."""
-from backend.database.models import User, LogEntry, get_session_local
-from backend.database.connection import init_db
+from backend.database.connection import init_db, get_db_session
+from backend.database.models import (
+    Base, User, LogEntry, 
+    get_engine, get_session_local,
+    get_database_url
+)
 
-__all__ = ['User', 'LogEntry', 'init_db', 'get_session_local']
-
+__all__ = ['init_db', 'get_db_session', 'Base', 'User', 'LogEntry', 
+           'get_engine', 'get_session_local', 'get_database_url']

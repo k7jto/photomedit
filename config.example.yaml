@@ -1,0 +1,84 @@
+# PhotoMedit Configuration Example
+# Copy this file to config.yaml and fill in the appropriate values.
+# Do NOT commit real secrets to version control.
+
+# Server settings
+server:
+  port: 4750
+  host: "0.0.0.0"
+  # Replace with a strong, random secret for production
+  jwtSecret: "change-me-in-production"
+
+  corsOrigins:
+    - "http://localhost:3000"
+    - "http://localhost:5173"
+    - "http://localhost:4750"
+
+  session_cookie_secure: false
+  session_cookie_samesite: "Lax"
+  allowDefaultJwtSecretForDev: true
+
+# Authentication
+auth:
+  enabled: true
+  # Admin user kept in config for initial access
+  # Other users are stored in MariaDB database (configure database section)
+  adminUser:
+    username: "admin"
+    email: "admin@domain.com"  # Admin email for password resets and notifications
+    passwordHash: "$2b$12$1aCOPTBsVc.cjOJnQqhcuue84mGVEu1JKS4VrMXasJwjhmZM8eK5G"  # password: admin
+    isAdmin: true
+
+# Libraries (NAS directories)
+libraries:
+- id: "library1"
+  name: "My Pictures"
+  # Replace with the actual absolute path to the library root
+  rootPath: "/data/pictures"
+
+# Thumbnail cache
+thumbnailCacheRoot: "/data/thumbnails"
+
+# Upload root (where new upload batches are stored)
+# PhotoMedit stores new upload batches under this path as <sanitizedName>-<timestamp>
+uploadRoot: "/data/uploads"
+
+# Upload/Download limits
+limits:
+  upload:
+    maxFiles: 500
+    maxBytesPerFile: 524288000  # 500 MB
+    maxBytesTotal: 10737418240  # 10 GB
+  download:
+    maxFiles: 10000
+    maxBytes: 21474836480  # 20 GB
+
+# Geocoding
+geocoding:
+  provider: "nominatim"
+  enabled: true
+  userAgent: "PhotoMedit/1.0"
+  rateLimit: 1.0  # seconds between requests
+
+# Digital Asset Manager (DAM) integration
+# Files are copied to the DAM folder when published
+# dam.enabled defaults to False — do not point DAM to a non-existent folder in production
+dam:
+  enabled: false  # Set to true if using a DAM (e.g., Immich, PhotoPrism)
+  name: "Immich"  # Display name for the DAM
+  url: "http://localhost:2283"  # URL to access DAM web interface (for linking)
+  folderPath: "/data/dam"  # Where to copy published files
+
+# Database configuration (optional; MariaDB/MySQL supported)
+# Uncomment and configure the section below for database-backed users/libraries.
+# The config loader supports: db.host, db.port, db.name, db.user, db.password
+# database:
+#   host: "mariadb"       # DB host service name (matches docker-compose DB_HOST)
+#   port: 3306            # DB port
+#   name: "photomedit"    # Database name
+#   user: "photomedit"    # DB user
+#   password: "change_me" # DB password
+
+# Logging
+logging:
+  level: "INFO"  # DEBUG, INFO, WARNING, ERROR

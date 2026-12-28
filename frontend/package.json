@@ -9,8 +9,8 @@
     "axios": "^1.6.2"
   },
   "devDependencies": {
-    "@vitejs/plugin-react": "^4.2.1",
-    "vite": "^5.0.8"
+    "@vitejs/plugin-react": "^4.3.4",
+    "vite": "^5.4.14"
   },
   "scripts": {
     "dev": "vite",

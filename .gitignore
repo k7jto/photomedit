@@ -61,4 +61,13 @@ data/
 .DS_Store
 Thumbs.db
 
-build-synology/photomedit-image.tar.gz
+
+# Local private config (contains secrets) - ship config.example.yaml instead
+config.yaml
+
+# Local artifacts
+.tmp_thumbnails/
+.tmp_uploads/
+photomedit/
+photomedit*-image.tar.gz
+build-synology/*.tar.gz

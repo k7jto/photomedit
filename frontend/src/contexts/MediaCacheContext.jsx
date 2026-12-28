@@ -21,11 +21,11 @@ export const MediaCacheProvider = ({ children }) => {
   const getCachedMedia = useCallback((libraryId, folderId, reviewStatus, maxAge = 5 * 60 * 1000) => {
     const key = getCacheKey(libraryId, folderId, reviewStatus)
     const cached = cache[key]
-    
+
     if (cached && (Date.now() - cached.timestamp) < maxAge) {
       return cached.data
     }
-    
+
     return null
   }, [cache])
 
@@ -107,5 +107,3 @@ export const MediaCacheProvider = ({ children }) => {
     </MediaCacheContext.Provider>
   )
 }
-
-

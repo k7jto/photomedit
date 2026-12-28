@@ -1,25 +1,29 @@
-"""Logging service for database operations."""
-from backend.database.models import LogEntry, get_session_local
-from datetime import datetime
-from typing import Optional, Dict, Any
-import json
-import logging
+"""Logging service - optional DB feature."""
+try:
+    from backend.database.models import LogEntry, get_session_local
+    from datetime import datetime
+    import json
+    SQLALCHEMY_AVAILABLE = True
+except ImportError:
+    SQLALCHEMY_AVAILABLE = False
+    LogEntry = None
+    get_session_local = None
 
-# Get database session
-def get_db():
-    return get_session_local()()
-
-logger = logging.getLogger(__name__)
-
+logger = None
+def _get_logger():
+    global logger
+    if logger is None:
+        import logging
+        logger = logging.getLogger(__name__)
+    return logger
 
 class LogService:
-    """Service for application logging to database."""
-    
     @staticmethod
-    def log(level: str, message: str, logger_name: str = None, user: str = None, 
-            ip_address: str = None, details: Dict[str, Any] = None):
-        """Create a log entry."""
-        db = get_db()
+    def log(level, message, logger_name=None, user=None, ip_address=None, details=None):
+        if not SQLALCHEMY_AVAILABLE:
+            _get_logger().warning("SQLAlchemy not available; database logging not possible")
+            return
+        db = get_session_local()
         try:
             log_entry = LogEntry(
                 level=level.upper(),
@@ -32,16 +36,17 @@ class LogService:
             db.add(log_entry)
             db.commit()
         except Exception as e:
-            # Don't fail if logging fails - just log to standard logger
-            logger.error(f"Failed to write log entry to database: {e}")
+            _get_logger().error(f"Failed to write log entry to database: {e}")
             db.rollback()
         finally:
             db.close()
-    
+
     @staticmethod
-    def get_logs(limit: int = 100, level: str = None, user: str = None):
-        """Get recent log entries."""
-        db = get_db()
+    def get_logs(limit=100, level=None, user=None):
+        if not SQLALCHEMY_AVAILABLE:
+            _get_logger().warning("SQLAlchemy not available; cannot query logs")
+            return []
+        db = get_session_local()
         try:
             query = db.query(LogEntry)
             if level:
@@ -50,8 +55,7 @@ class LogService:
                 query = query.filter(LogEntry.user == user)
             return query.order_by(LogEntry.timestamp.desc()).limit(limit).all()
         except Exception as e:
-            logger.error(f"Error getting logs: {e}")
+            _get_logger().error(f"Error getting logs: {e}")
             return []
         finally:
             db.close()
-

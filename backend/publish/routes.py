@@ -1,6 +1,7 @@
 """Publish to DAM routes."""
 from flask import Blueprint, request, jsonify, current_app
 from backend.security.sanitizer import PathSanitizer
+from backend.media.pairing import pair_paths
 from backend.utils.publishing import (
     publish_file, publish_multiple, is_published, get_publish_info
 )
@@ -79,7 +80,10 @@ def publish_media():
             errors.append({'mediaId': media_id, 'error': 'File not found'})
             continue
         
-        source_paths.append(resolved_path)
+        # Publishing a visible JPG also publishes its paired RAW (both stay in sync)
+        for pair_file in pair_paths(resolved_path):
+            if pair_file not in source_paths:
+                source_paths.append(pair_file)
     
     if not source_paths:
         return jsonify({

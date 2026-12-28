@@ -1,6 +1,16 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import { useNavigate, useParams, useLocation } from 'react-router-dom'
-import { getMediaDetail, updateMedia, rejectMedia, navigateMedia, getPreviewUrl, getThumbnailUrl, getPublishConfig, publishMedia } from '../services/api'
+import {
+  getMediaDetail,
+  updateMedia,
+  rejectMedia,
+  navigateMedia,
+  getPreviewUrl,
+  getThumbnailUrl,
+  getPublishConfig,
+  publishMedia,
+  getPublishStatus
+} from '../services/api'
 import { useMediaCache } from '../contexts/MediaCacheContext'
 
 function MediaDetail() {
@@ -9,22 +19,27 @@ function MediaDetail() {
   const [navigating, setNavigating] = useState(false)
   const [saving, setSaving] = useState(false)
   const [rejecting, setRejecting] = useState(false)
+  const [publishing, setPublishing] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
   const [formData, setFormData] = useState({})
-  const [markReviewed, setMarkReviewed] = useState(true)
+  const [markReviewed, setMarkReviewed] = useState(false)
   const [showCorrectionDialog, setShowCorrectionDialog] = useState(false)
   const [correctionNotes, setCorrectionNotes] = useState('')
-  const [publishing, setPublishing] = useState(false)
   const [damConfig, setDamConfig] = useState(null)
   const navigate = useNavigate()
   const location = useLocation()
   const { mediaId } = useParams()
   const { updateMediaItem, removeMediaItem } = useMediaCache()
-  
-  // Extract libraryId and folderId from the previous location state or mediaId
+
+  // One-ahead preview prefetch (warms browser + backend disk cache after current image loads)
+  const prefetchedNextByMedia = useRef({})
+  const prefetchedNextMetaByMedia = useRef({})
+  const prefetchKeyRef = useRef(0)
+
+  // Extract libraryId/folderId/reviewStatus from the location state (set when
+  // navigating from MediaGrid) or fall back to parsing the mediaId.
   const getLibraryAndFolder = () => {
-    // Try to get from location state (set when navigating from MediaGrid)
     if (location.state?.libraryId && location.state?.folderId !== undefined) {
       return {
         libraryId: location.state.libraryId,
@@ -32,28 +47,76 @@ function MediaDetail() {
         reviewStatus: location.state.reviewStatus || 'unreviewed'
       }
     }
-    
-    // Fallback: extract from mediaId (format: "libraryId|relativePath")
     if (mediaId && mediaId.includes('|')) {
       const [libraryId, ...pathParts] = mediaId.split('|')
       const relativePath = pathParts.join('|')
-      // Extract folder from path (everything except filename)
       const pathPartsArray = relativePath.split('/')
-      const folderId = pathPartsArray.length > 1 
+      const folderId = pathPartsArray.length > 1
         ? pathPartsArray.slice(0, -1).join('/')
         : ''
       return { libraryId, folderId, reviewStatus: 'unreviewed' }
     }
-    
     return null
   }
 
   useEffect(() => {
+    // Invalidate any in-flight next-image prefetch for previous media.
+    prefetchKeyRef.current += 1
     loadMedia()
   }, [mediaId])
 
+  const warmImageUrl = (url) => new Promise((resolve) => {
+    if (!url) return resolve()
+    const img = new Image()
+    img.onload = () => resolve()
+    img.onerror = () => resolve()
+    img.src = url
+  })
+
+  const prefetchNext = async (currentMedia, { warmPreview = true } = {}) => {
+    if (!currentMedia) return
+    const context = getLibraryAndFolder()
+    const reviewStatus = context?.reviewStatus || formData.reviewStatus || 'unreviewed'
+    const currentMediaId = decodeURIComponent(mediaId)
+    const myKey = prefetchKeyRef.current
+
+    let nextId
+    try {
+      const response = await navigateMedia(currentMediaId, 'next', reviewStatus)
+      nextId = response.data?.nextId
+    } catch (err) {
+      return
+    }
+
+    if (prefetchKeyRef.current !== myKey) return
+    if (!nextId) return
+
+    // Warm metadata/detail early (uses backend metadata cache) so Next navigation is fast.
+    if (prefetchedNextMetaByMedia.current[currentMediaId] !== nextId) {
+      prefetchedNextMetaByMedia.current[currentMediaId] = nextId
+      getMediaDetail(nextId).catch(() => {})
+    }
+
+    // Warm preview image (browser cache + backend single-flight preview generation).
+    if (!warmPreview) return
+    if (prefetchedNextByMedia.current[currentMediaId] === nextId) return
+    prefetchedNextByMedia.current[currentMediaId] = nextId
+    await warmImageUrl(getPreviewUrl(nextId))
+  }
+
+  // Start warming next metadata as soon as current detail is known (don't wait for image load).
   useEffect(() => {
-    // Load DAM config once
+    if (!media) return
+    prefetchNext(media, { warmPreview: false })
+  }, [media?.libraryId, media?.relativePath, formData.reviewStatus])
+
+  const handleImageLoad = () => {
+    // After current image is displayed, warm next preview JPG too.
+    prefetchNext(media, { warmPreview: true })
+  }
+
+  // Load DAM publish config once
+  useEffect(() => {
     getPublishConfig().then(response => {
       setDamConfig(response.data)
     }).catch(() => {
@@ -84,13 +147,17 @@ function MediaDetail() {
 
   const loadMedia = async () => {
     if (!mediaId) return
-    
+
     setLoading(true)
     setError('')
     try {
       const response = await getMediaDetail(decodeURIComponent(mediaId))
-      setMedia(response.data)
-      const metadata = response.data.logicalMetadata || {}
+      const data = response.data
+      setMedia(data)
+      const metadata = data.logicalMetadata || {}
+      // Read correction fields from the media response (top-level first, then logicalMetadata)
+      const correctionNeeded = (data.correctionNeeded ?? metadata.correctionNeeded) || false
+      const correctionNotesVal = (data.correctionNotes ?? metadata.correctionNotes) || ''
       setFormData({
         eventDate: metadata.eventDate || '',
         eventDateDisplay: metadata.eventDateDisplay || '',
@@ -101,10 +168,21 @@ function MediaDetail() {
         people: (metadata.people || []).join(', '),
         locationName: metadata.locationName || '',
         reviewStatus: metadata.reviewStatus || 'unreviewed',
-        correctionNeeded: metadata.correctionNeeded || false,
-        correctionNotes: metadata.correctionNotes || ''
+        correctionNeeded,
+        correctionNotes: correctionNotesVal
       })
-      setCorrectionNotes(metadata.correctionNotes || '')
+      setCorrectionNotes(correctionNotesVal)
+
+      // Publish status
+      getPublishStatus(decodeURIComponent(mediaId)).then(resp => {
+        const published = !!resp.data?.published || resp.data?.isPublished === true || resp.data?.status === 'published'
+        setFormData(prev => ({ ...prev, isPublished: published }))
+        if (published) {
+          setFormData(prev => ({ ...prev, publishedTo: damConfig?.name }))
+        }
+      }).catch(() => {
+        // Publish status endpoint not ready; that's fine
+      })
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to load media')
     } finally {
@@ -120,11 +198,11 @@ function MediaDetail() {
 
   const handleSave = async () => {
     if (!media) return
-    
+
     setSaving(true)
     setError('')
     setSuccess('')
-    
+
     try {
       const updateData = {
         ...formData,
@@ -135,25 +213,24 @@ function MediaDetail() {
       setSuccess('Metadata saved successfully' + (markReviewed ? ' and marked as reviewed' : ''))
       if (markReviewed) {
         setFormData(prev => ({ ...prev, reviewStatus: 'reviewed' }))
-        
-        // Update cache optimistically
+
+        // Optimistic cache updates
         const context = getLibraryAndFolder()
         if (context) {
+          const encodedId = decodeURIComponent(mediaId)
           updateMediaItem(
             context.libraryId,
             context.folderId,
             context.reviewStatus,
-            decodeURIComponent(mediaId),
+            encodedId,
             { reviewStatus: 'reviewed' }
           )
-          
-          // If filtering by unreviewed, remove from cache
           if (context.reviewStatus === 'unreviewed') {
             removeMediaItem(
               context.libraryId,
               context.folderId,
               context.reviewStatus,
-              decodeURIComponent(mediaId)
+              encodedId
             )
           }
         }
@@ -170,15 +247,14 @@ function MediaDetail() {
     if (!media || !window.confirm('Move this image to the rejected folder? It will be excluded from exports.')) {
       return
     }
-    
+
     setRejecting(true)
     setError('')
     setSuccess('')
-    
+
     try {
       await rejectMedia(decodeURIComponent(mediaId))
       setSuccess('Image moved to rejected folder')
-      // Navigate back after a short delay
       setTimeout(() => {
         navigate(-1)
       }, 1500)
@@ -190,17 +266,16 @@ function MediaDetail() {
 
   const handleNavigate = async (direction) => {
     if (!media || navigating) return
-    
+
     setNavigating(true)
     setError('')
-    
+
     try {
       const context = getLibraryAndFolder()
       const reviewStatus = context?.reviewStatus || formData.reviewStatus || 'unreviewed'
       const response = await navigateMedia(decodeURIComponent(mediaId), direction, reviewStatus)
-      
+
       if (response.data.nextId) {
-        // Preserve location state when navigating
         navigate(`/media/${encodeURIComponent(response.data.nextId)}`, {
           state: context || {
             libraryId: mediaId.split('|')[0],
@@ -209,7 +284,6 @@ function MediaDetail() {
           }
         })
       } else {
-        // No next/previous item found
         setError(`No ${direction === 'next' ? 'next' : 'previous'} item found`)
         setTimeout(() => setError(''), 2000)
       }
@@ -224,19 +298,19 @@ function MediaDetail() {
 
   const handleFlagForCorrection = async () => {
     if (!media) return
-    
+
     setSaving(true)
     setError('')
     setSuccess('')
-    
+
     try {
       const updateData = {
         correctionNeeded: true,
         correctionNotes: correctionNotes
       }
       await updateMedia(decodeURIComponent(mediaId), updateData)
-      setFormData(prev => ({ 
-        ...prev, 
+      setFormData(prev => ({
+        ...prev,
         correctionNeeded: true,
         correctionNotes: correctionNotes
       }))
@@ -252,19 +326,19 @@ function MediaDetail() {
 
   const handleClearCorrectionFlag = async () => {
     if (!media) return
-    
+
     setSaving(true)
     setError('')
     setSuccess('')
-    
+
     try {
       const updateData = {
         correctionNeeded: false,
         correctionNotes: ''
       }
       await updateMedia(decodeURIComponent(mediaId), updateData)
-      setFormData(prev => ({ 
-        ...prev, 
+      setFormData(prev => ({
+        ...prev,
         correctionNeeded: false,
         correctionNotes: ''
       }))
@@ -280,20 +354,20 @@ function MediaDetail() {
 
   const handlePublish = async () => {
     if (!media || !damConfig?.enabled) return
-    
+
     if (!window.confirm(`Publish this image to ${damConfig.name}? The file will be copied to the DAM folder.`)) {
       return
     }
-    
+
     setPublishing(true)
     setError('')
     setSuccess('')
-    
+
     try {
       const response = await publishMedia([decodeURIComponent(mediaId)])
       if (response.data.published > 0) {
-        setFormData(prev => ({ 
-          ...prev, 
+        setFormData(prev => ({
+          ...prev,
           isPublished: true,
           publishedTo: damConfig.name
         }))
@@ -328,15 +402,15 @@ function MediaDetail() {
             <span className="pm-media-title" style={{marginLeft: '1rem'}}>{media.filename}</span>
           </div>
           <div className="pm-toolbar-right">
-            <button 
-              className="pm-button pm-button-ghost" 
+            <button
+              className="pm-button pm-button-ghost"
               onClick={() => handleNavigate('previous')}
               disabled={navigating || loading}
             >
               {navigating ? 'Loading...' : '← Previous'}
             </button>
-            <button 
-              className="pm-button pm-button-ghost" 
+            <button
+              className="pm-button pm-button-ghost"
               onClick={() => handleNavigate('next')}
               disabled={navigating || loading}
             >
@@ -372,9 +446,9 @@ function MediaDetail() {
               <span>{loading ? 'Loading image...' : 'Loading next image...'}</span>
             </div>
           )}
-          <img 
-            src={getPreviewUrl(mediaId)} 
-            alt={media.filename} 
+          <img
+            src={getPreviewUrl(mediaId)}
+            alt={media.filename}
             style={{
               maxWidth: '100%',
               maxHeight: '80vh',
@@ -383,19 +457,21 @@ function MediaDetail() {
               opacity: (loading || navigating) ? 0.3 : 1,
               transition: 'opacity 0.2s ease'
             }}
+            loading="lazy"
+            decoding="async"
+            onLoad={handleImageLoad}
             onError={(e) => {
-              // Fallback to thumbnail if preview fails
               e.target.src = getThumbnailUrl(mediaId)
             }}
           />
         </div>
       </div>
-      
+
       <div className="pm-detail">
         <div className="pm-detail-meta">
           {error && <div style={{color: 'var(--pm-error)', padding: '0.5rem', background: 'rgba(249, 115, 115, 0.1)', borderRadius: 'var(--pm-radius-sm)', marginBottom: '1rem'}}>{error}</div>}
           {success && <div style={{color: 'var(--pm-success)', padding: '0.5rem', background: 'rgba(16, 185, 129, 0.1)', borderRadius: 'var(--pm-radius-sm)', marginBottom: '1rem'}}>{success}</div>}
-          
+
           <div className="pm-field">
             <div className="pm-field-label">Event Date</div>
             <input
@@ -406,7 +482,7 @@ function MediaDetail() {
               placeholder="YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS"
             />
           </div>
-          
+
           <div className="pm-field">
             <div className="pm-field-label">Event Date Display</div>
             <input
@@ -417,7 +493,7 @@ function MediaDetail() {
               placeholder="e.g., Summer 1923"
             />
           </div>
-          
+
           <div className="pm-field">
             <div className="pm-field-label">Date Precision</div>
             <select
@@ -431,7 +507,7 @@ function MediaDetail() {
               <option value="UNKNOWN">Unknown</option>
             </select>
           </div>
-          
+
           <div className="pm-field">
             <label style={{display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer'}}>
               <input
@@ -443,7 +519,7 @@ function MediaDetail() {
               <span className="pm-field-label" style={{margin: 0}}>Approximate Date</span>
             </label>
           </div>
-          
+
           <div className="pm-field">
             <div className="pm-field-label">Subject</div>
             <input
@@ -453,7 +529,7 @@ function MediaDetail() {
               onChange={(e) => handleChange('subject', e.target.value)}
             />
           </div>
-          
+
           <div className="pm-field">
             <div className="pm-field-label">Notes</div>
             <textarea
@@ -462,7 +538,7 @@ function MediaDetail() {
               onChange={(e) => handleChange('notes', e.target.value)}
             />
           </div>
-          
+
           <div className="pm-field">
             <div className="pm-field-label">People (comma-separated)</div>
             <input
@@ -473,7 +549,7 @@ function MediaDetail() {
               placeholder="John Doe, Jane Smith"
             />
           </div>
-          
+
           <div className="pm-field">
             <div className="pm-field-label">Location</div>
             <input
@@ -483,7 +559,7 @@ function MediaDetail() {
               onChange={(e) => handleChange('locationName', e.target.value)}
             />
           </div>
-          
+
           <div className="pm-field">
             <div className="pm-field-label">Review Status</div>
             <div style={{display: 'flex', gap: '1rem', alignItems: 'center'}}>
@@ -507,7 +583,7 @@ function MediaDetail() {
               </label>
             </div>
           </div>
-          
+
           {/* Published Indicator */}
           {formData.isPublished && (
             <div style={{
@@ -521,14 +597,9 @@ function MediaDetail() {
               <div style={{display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: '600'}}>
                 <span>✓</span> Published to {formData.publishedTo || 'DAM'}
               </div>
-              {formData.publishedAt && (
-                <div style={{fontSize: '0.75rem', color: 'var(--pm-text-muted)', marginTop: '0.25rem'}}>
-                  {new Date(formData.publishedAt).toLocaleString()}
-                </div>
-              )}
             </div>
           )}
-          
+
           {/* Correction Flag Indicator */}
           {formData.correctionNeeded && (
             <div style={{
@@ -557,13 +628,13 @@ function MediaDetail() {
               </button>
             </div>
           )}
-          
+
           <div style={{marginTop: '1rem', display: 'flex', gap: '0.5rem', flexWrap: 'wrap'}}>
             <button className="pm-button pm-button-primary" onClick={handleSave} disabled={saving}>
               {saving ? 'Saving...' : 'Save (S)'}
             </button>
-            <button 
-              className="pm-button pm-button-ghost" 
+            <button
+              className="pm-button pm-button-ghost"
               onClick={() => {
                 setCorrectionNotes(formData.correctionNotes || '')
                 setShowCorrectionDialog(true)
@@ -576,17 +647,17 @@ function MediaDetail() {
             >
               {formData.correctionNeeded ? '⚠️ Edit Flag' : '🚩 Flag for Correction'}
             </button>
-            <button 
-              className="pm-button pm-button-ghost" 
-              onClick={handleReject} 
+            <button
+              className="pm-button pm-button-ghost"
+              onClick={handleReject}
               disabled={rejecting}
               style={{color: 'var(--pm-error)', borderColor: 'var(--pm-error)'}}
             >
               {rejecting ? 'Moving...' : 'Reject'}
             </button>
             {damConfig?.enabled && !formData.isPublished && (
-              <button 
-                className="pm-button pm-button-ghost" 
+              <button
+                className="pm-button pm-button-ghost"
                 onClick={handlePublish}
                 disabled={publishing || formData.correctionNeeded}
                 style={{
@@ -599,7 +670,7 @@ function MediaDetail() {
               </button>
             )}
           </div>
-          
+
           {/* Correction Dialog */}
           {showCorrectionDialog && (
             <div style={{
@@ -643,8 +714,8 @@ function MediaDetail() {
                   autoFocus
                 />
                 <div style={{display: 'flex', gap: '0.5rem', justifyContent: 'flex-end'}}>
-                  <button 
-                    className="pm-button pm-button-ghost" 
+                  <button
+                    className="pm-button pm-button-ghost"
                     onClick={() => {
                       setShowCorrectionDialog(false)
                       setError('')
@@ -652,8 +723,8 @@ function MediaDetail() {
                   >
                     Cancel
                   </button>
-                  <button 
-                    className="pm-button pm-button-primary" 
+                  <button
+                    className="pm-button pm-button-primary"
                     onClick={async () => {
                       await handleFlagForCorrection()
                     }}
@@ -673,4 +744,3 @@ function MediaDetail() {
 }
 
 export default MediaDetail
-

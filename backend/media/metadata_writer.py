@@ -1,256 +1,146 @@
-"""Metadata writer using exiftool."""
-import subprocess
+"""Metadata writer."""
 import os
+import subprocess
+import tempfile
 import logging
-from pathlib import Path
+import re
 from typing import Dict, Any
-from backend.utils.timestamp import format_event_date_for_exif
 
-logger = logging.getLogger(__name__)
+log = logging.getLogger(__name__)
+
+_SAFE_TAG = re.compile(r'[A-Za-z0-9][A-Za-z0-9:_-]*')
+
+
+def _parse_people(value: Any) -> list[str]:
+    """Normalize the people field into a list of names."""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        raw_items = [str(item) for item in value]
+    else:
+        raw_items = [str(value)]
+    return [name.strip() for item in raw_items for name in item.split(',') if name.strip()]
 
 
 class MetadataWriter:
-    """Write metadata to media files using exiftool."""
-    
+    """Write logical metadata using exiftool via an argfile (CLI-injection safe)."""
+
     @staticmethod
-    def _run_exiftool(file_path: str, tags: Dict[str, str], write_sidecar: bool = False) -> bool:
-        """Run exiftool to write tags."""
+    def _user_comment_holds_notes(media_path: str) -> bool:
+        """Preserve legacy UserComment values that actually hold Notes."""
         try:
-            # Check if file is writable
-            if not os.access(file_path, os.W_OK):
-                logger.error(f"File is not writable: {file_path}")
-                return False
-            
-            args = []
-            if write_sidecar:
-                # For sidecar writes, use -o to write XMP tags to sidecar file
-                from backend.utils.sidecar import get_sidecar_path
-                sidecar_path = get_sidecar_path(file_path)
-                # Ensure sidecar directory exists
-                os.makedirs(os.path.dirname(sidecar_path), exist_ok=True)
-                # Use -o to write to sidecar file
-                args.append('-o')
-                args.append(sidecar_path)
-            
-            for key, value in tags.items():
-                if value is not None and value != '':
-                    # Escape special characters in values
-                    value_str = str(value).replace('\\', '\\\\').replace('$', '\\$')
-                    # Standard tag format: -TagName=value
-                    args.append(f'-{key}={value_str}')
-            
-            # Use -overwrite_original to avoid backup files, -P to preserve file modification date
-            # -m to ignore minor errors
-            if write_sidecar:
-                # For sidecar, don't use -overwrite_original (we're writing to a different file)
-                cmd = ['exiftool', '-P', '-m'] + args + [file_path]
-            else:
-                cmd = ['exiftool', '-overwrite_original', '-P', '-m'] + args + [file_path]
-            
-            logger.debug(f"Running exiftool: {' '.join(cmd)}")
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=60
+            from backend.media.metadata_reader import MetadataReader
+            exif = MetadataReader._run_exiftool(
+                media_path, ['-XMP:UserComment', '-XMP:Description', '-IPTC:Caption-Abstract']
             )
-            
-            if result.returncode != 0:
-                logger.error(f"Exiftool failed for {file_path}: {result.stderr}")
-                logger.debug(f"Exiftool stdout: {result.stdout}")
+            if not exif:
                 return False
-            
-            logger.info(f"Successfully wrote metadata to {file_path}")
-            return True
-        except subprocess.TimeoutExpired:
-            logger.error(f"Exiftool timed out for {file_path}")
+            user_comment = str(exif.get('XMP:UserComment') or '').strip()
+            notes = str(exif.get('XMP:Description') or exif.get('IPTC:Caption-Abstract') or '').strip()
+            return bool(user_comment and notes and user_comment == notes
+                        and not user_comment.startswith('PhotoMedit:'))
+        except Exception:
             return False
+
+    @staticmethod
+    def _build_arg_lines(media_path: str, metadata: Dict[str, Any], is_image: bool) -> list[str]:
+        """Translate logical field names into exiftool tag arguments."""
+        lines: list[str] = []
+
+        def add(tag: str, value: Any) -> None:
+            if not _SAFE_TAG.fullmatch(tag):
+                log.error(f"Rejected unsafe metadata tag name: {tag!r}")
+                raise ValueError(f"Unsafe tag name: {tag!r}")
+            str_value = str(value).replace('\n', ' ').replace('\r', ' ')
+            lines.append(f'-{tag}={str_value}')
+
+        for key, value in metadata.items():
+            if value is None:
+                continue
+            str_value = str(value).strip()
+
+            if key == 'subject':
+                add('XMP:Title', str_value)
+                if is_image:
+                    add('IPTC:ObjectName', str_value)
+            elif key == 'notes':
+                add('XMP:Description', str_value)
+                if is_image:
+                    add('IPTC:Caption-Abstract', str_value)
+            elif key == 'people':
+                people = _parse_people(value)
+                if people:
+                    for person in people:
+                        add('XMP:Subject', person)
+                        if is_image:
+                            add('IPTC:Keywords', person)
+                else:
+                    add('XMP:Subject', '')
+                    if is_image:
+                        add('IPTC:Keywords', '')
+            elif key == 'locationName':
+                add('XMP:Location', str_value)
+                if is_image:
+                    add('IPTC:Location', str_value)
+            elif key == 'locationCoords':
+                coords = value if isinstance(value, dict) else {}
+                lat, lon = coords.get('lat'), coords.get('lon')
+                if is_image and lat is not None and lon is not None:
+                    add('EXIF:GPSLatitude', lat)
+                    add('EXIF:GPSLongitude', lon)
+                    add('EXIF:GPSLatitudeRef', 'N' if float(lat) >= 0 else 'S')
+                    add('EXIF:GPSLongitudeRef', 'E' if float(lon) >= 0 else 'W')
+                elif not coords and is_image:
+                    for tag in ('EXIF:GPSLatitude', 'EXIF:GPSLongitude',
+                                'EXIF:GPSLatitudeRef', 'EXIF:GPSLongitudeRef'):
+                        add(tag, '')
+            elif key == 'reviewStatus':
+                if not MetadataWriter._user_comment_holds_notes(media_path):
+                    add('XMP:UserComment', f'PhotoMedit:{str_value.lower()}')
+            elif key == 'eventDate':
+                if str_value:
+                    add('XMP:DateCreated', str_value)
+                    if is_image:
+                        add('EXIF:DateTimeOriginal', str_value)
+                else:
+                    add('XMP:DateCreated', '')
+            elif key in ('eventDateDisplay', 'eventDatePrecision', 'eventDateApproximate'):
+                # Custom PhotoMedit XMP tags require an ExifTool user-defined tag
+                # config; skip rather than emit undefined-tag warnings.
+                continue
+            else:
+                if not _SAFE_TAG.fullmatch(key):
+                    log.error(f"Rejected unsafe metadata tag name: {key!r}")
+                    raise ValueError(f"Unsafe tag name: {key!r}")
+                add(key, str_value)
+
+        return lines
+
+    @staticmethod
+    def write_metadata(media_path: str, metadata: Dict[str, Any], is_image: bool) -> bool:
+        """Write metadata to a file using exiftool via argfile to avoid CLI injection."""
+        try:
+            arg_lines = MetadataWriter._build_arg_lines(media_path, metadata, is_image)
+            if not arg_lines:
+                return True
+
+            with tempfile.NamedTemporaryFile(mode='w', delete=False, encoding='utf-8') as af:
+                af.write('\n'.join(arg_lines))
+                argfile_path = af.name
+            try:
+                cmd = [
+                    'exiftool',
+                    '-@', argfile_path,
+                    '-overwrite_original',
+                    '--', media_path
+                ]
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                if result.returncode != 0 or 'Warning: Tag' in result.stderr:
+                    log.error(f"exiftool failed for {media_path}: {result.stderr}")
+                    return False
+                return True
+            finally:
+                os.remove(argfile_path)
         except Exception as e:
-            logger.error(f"Exception in _run_exiftool for {file_path}: {e}", exc_info=True)
+            log.error(f"Failed to write metadata to {media_path}: {e}")
             return False
-    
-    @staticmethod
-    def _parse_location_name(location_name: str) -> tuple:
-        """Parse location name into city and country if possible."""
-        # Simple parsing: assume format like "City, Country" or just "City"
-        # This is a basic implementation - could be enhanced with geocoding
-        if not location_name:
-            return None, None
-        
-        parts = [p.strip() for p in location_name.split(',')]
-        if len(parts) >= 2:
-            city = parts[0]
-            country = parts[-1]
-            return city, country
-        elif len(parts) == 1:
-            # If only one part, assume it's a city
-            return parts[0], None
-        return None, None
-    
-    @staticmethod
-    def write_metadata(file_path: str, metadata: Dict[str, Any], is_image: bool = True) -> bool:
-        """
-        Write logical metadata to a media file.
-        
-        For images: writes to both embedded EXIF/IPTC and sidecar XMP
-        For videos: writes primarily to sidecar XMP
-        
-        Follows the final metadata strategy:
-        - Date: XMP-exif:DateTimeOriginal, EXIF:DateTimeOriginal, EXIF:CreateDate, EXIF:ModifyDate
-        - Subject/Notes: XMP-dc:description, IPTC:Caption-Abstract
-        - Location: XMP-photoshop:City, XMP-photoshop:Country, IPTC:City, IPTC:Country-PrimaryLocationName
-        - People/Keywords: XMP-dc:subject[], IPTC:Keywords[]
-        - Title: XMP-dc:title, IPTC:ObjectName
-        """
-        tags = {}
-        
-        # Event date - write to all specified tags
-        event_date = metadata.get('eventDate')
-        if event_date:
-            from backend.utils.timestamp import parse_event_date
-            from datetime import datetime
-            
-            # Parse date string if needed
-            if isinstance(event_date, str):
-                dt = parse_event_date(event_date)
-                if dt:
-                    precision = metadata.get('eventDatePrecision', 'DAY')
-                    formatted_date = format_event_date_for_exif(dt, precision)
-                else:
-                    # Try to use as-is if it's already in EXIF format
-                    formatted_date = event_date
-            elif isinstance(event_date, datetime):
-                precision = metadata.get('eventDatePrecision', 'DAY')
-                formatted_date = format_event_date_for_exif(event_date, precision)
-            else:
-                formatted_date = str(event_date)
-            
-            if formatted_date:
-                # Write to all date tags as specified
-                tags['XMP-exif:DateTimeOriginal'] = formatted_date
-                if is_image:
-                    tags['EXIF:DateTimeOriginal'] = formatted_date
-                    tags['EXIF:CreateDate'] = formatted_date
-                    tags['EXIF:ModifyDate'] = formatted_date
-        
-        # Custom PhotoMedit fields
-        if metadata.get('eventDateDisplay'):
-            tags['XMP:PhotoMeditEventDateDisplay'] = str(metadata['eventDateDisplay'])
-        if metadata.get('eventDatePrecision'):
-            tags['XMP:PhotoMeditEventDatePrecision'] = str(metadata['eventDatePrecision'])
-        if metadata.get('eventDateApproximate') is not None:
-            tags['XMP:PhotoMeditEventDateApproximate'] = 'true' if metadata['eventDateApproximate'] else 'false'
-        
-        # Title (Subject)
-        if 'subject' in metadata:
-            subject = metadata['subject'] or ''
-            if subject:
-                tags['XMP-dc:title'] = subject
-                if is_image:
-                    tags['IPTC:ObjectName'] = subject
-        
-        # Notes/Description
-        if 'notes' in metadata:
-            notes = metadata['notes'] or ''
-            if notes:
-                tags['XMP-dc:description'] = notes
-                if is_image:
-                    tags['IPTC:Caption-Abstract'] = notes
-        
-        # People (Keywords)
-        if 'people' in metadata:
-            people = metadata['people'] or []
-            if isinstance(people, list) and people:
-                # For XMP-dc:subject, exiftool expects array format
-                # We'll write each person as a separate subject tag
-                people_list = [str(p).strip() for p in people if p and str(p).strip()]
-                if people_list:
-                    # IPTC:Keywords accepts comma-separated or can be written multiple times
-                    keywords_str = ','.join(people_list)
-                    if is_image:
-                        tags['IPTC:Keywords'] = keywords_str
-                    
-                    # XMP-dc:subject - write as comma-separated, exiftool will parse as array
-                    tags['XMP-dc:subject'] = ','.join(people_list)
-        
-        # Location
-        if 'locationName' in metadata:
-            location = metadata['locationName'] or ''
-            if location:
-                city, country = MetadataWriter._parse_location_name(location)
-                if city:
-                    tags['XMP-photoshop:City'] = city
-                    if is_image:
-                        tags['IPTC:City'] = city
-                if country:
-                    tags['XMP-photoshop:Country'] = country
-                    if is_image:
-                        tags['IPTC:Country-PrimaryLocationName'] = country
-        
-        # GPS coordinates
-        if 'locationCoords' in metadata and metadata['locationCoords']:
-            coords = metadata['locationCoords']
-            if is_image and coords.get('lat') is not None and coords.get('lon') is not None:
-                tags['EXIF:GPSLatitude'] = str(coords['lat'])
-                tags['EXIF:GPSLongitude'] = str(coords['lon'])
-                tags['EXIF:GPSLatitudeRef'] = 'N' if coords['lat'] >= 0 else 'S'
-                tags['EXIF:GPSLongitudeRef'] = 'E' if coords['lon'] >= 0 else 'W'
-        
-        # Note: Correction flags are stored in corrections.csv, not in image metadata
-        # This keeps workflow data separate from archival metadata
-        
-        # Review status - use XMP:UserComment with PhotoMedit prefix
-        # Only use UserComment if it's different from Notes (to avoid overwriting Notes stored in UserComment)
-        # Format: "PhotoMedit:reviewed" or "PhotoMedit:unreviewed"
-        if 'reviewStatus' in metadata:
-            review_value = str(metadata['reviewStatus']).lower()
-            
-            # Read existing UserComment and Notes to check if UserComment is being used for Notes
-            from backend.media.metadata_reader import MetadataReader as MR
-            existing_exif = MR._run_exiftool(file_path, ['-XMP:UserComment', '-XMP:Description', '-IPTC:Caption-Abstract'])
-            existing_user_comment = (existing_exif.get('XMP:UserComment', '') if existing_exif else '') or ''
-            existing_notes = (
-                (existing_exif.get('XMP:Description', '') if existing_exif else '') or
-                (existing_exif.get('IPTC:Caption-Abstract', '') if existing_exif else '') or
-                ''
-            )
-            
-            # Only write to UserComment if it's empty, PhotoMedit-prefixed, or different from Notes
-            notes_in_usercomment = (
-                existing_user_comment and 
-                existing_notes and 
-                existing_user_comment.strip() == existing_notes.strip()
-            )
-            
-            if not notes_in_usercomment or existing_user_comment.startswith('PhotoMedit:'):
-                tags['XMP:UserComment'] = f'PhotoMedit:{review_value}'
-        
-        # Write to file
-        if is_image:
-            # Determine if this is a RAW file (needs sidecar) or standard image (embedded only)
-            ext = Path(file_path).suffix.lower()
-            raw_extensions = {'.orf', '.nef', '.cr2', '.cr3', '.raf', '.arw', '.dng', '.rw2', '.srw', '.pef', '.x3f'}
-            is_raw = ext in raw_extensions
-            
-            # Write to embedded metadata first (all tags)
-            embedded_success = MetadataWriter._run_exiftool(file_path, tags, write_sidecar=False)
-            
-            # Only create sidecar for RAW files (JPGs and other standard formats support embedded XMP)
-            if is_raw:
-                # Also write XMP tags to sidecar file for RAW files
-                # Extract only XMP tags for sidecar
-                xmp_tags = {k: v for k, v in tags.items() if k.startswith('XMP')}
-                if xmp_tags:
-                    sidecar_success = MetadataWriter._run_exiftool(file_path, xmp_tags, write_sidecar=True)
-                else:
-                    sidecar_success = True  # No XMP tags to write
-                return embedded_success and sidecar_success
-            else:
-                # For JPGs and other standard formats, embedded metadata only (no sidecar)
-                return embedded_success
-        else:
-            # For videos, write primarily to sidecar (XMP tags only)
-            xmp_tags = {k: v for k, v in tags.items() if k.startswith('XMP')}
-            if xmp_tags:
-                return MetadataWriter._run_exiftool(file_path, xmp_tags, write_sidecar=True)
-            return True

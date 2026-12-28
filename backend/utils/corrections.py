@@ -156,3 +156,79 @@ def list_corrections_in_folder(folder_path: str) -> List[Dict]:
 
 
 
+
+
+def set_corrections_for_files(folder_path: str, filenames: list[str],
+                              username: str, correction_notes: str) -> bool:
+    """Add/update a correction flag for every filename in one CSV read/write."""
+    csv_path = get_corrections_file_path(folder_path)
+    names = set(filenames)
+    rows = []
+    active_found = set()
+    timestamp = datetime.utcnow().isoformat() + 'Z'
+
+    if os.path.exists(csv_path):
+        try:
+            with open(csv_path, 'r', newline='', encoding='utf-8') as f:
+                for row in csv.DictReader(f):
+                    name = row.get('filename', '')
+                    if name in names and not row.get('cleared_at'):
+                        row['username'] = username
+                        row['correction_notes'] = correction_notes
+                        row['flagged_at'] = timestamp
+                        active_found.add(name)
+                    rows.append(row)
+        except Exception as e:
+            logger.error(f"Error reading corrections file {csv_path}: {e}")
+            return False
+
+    for name in names:
+        if name not in active_found:
+            rows.append({
+                'filename': name,
+                'username': username,
+                'correction_notes': correction_notes,
+                'flagged_at': timestamp,
+                'cleared_at': ''
+            })
+
+    try:
+        with open(csv_path, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+        return True
+    except Exception as e:
+        logger.error(f"Error writing corrections file {csv_path}: {e}")
+        return False
+
+
+def clear_corrections_for_files(folder_path: str, filenames: list[str]) -> bool:
+    """Clear correction flags for every filename in one CSV read/write."""
+    csv_path = get_corrections_file_path(folder_path)
+    if not os.path.exists(csv_path):
+        return True
+    names = set(filenames)
+    rows = []
+    found = False
+    try:
+        with open(csv_path, 'r', newline='', encoding='utf-8') as f:
+            for row in csv.DictReader(f):
+                if row.get('filename') in names and not row.get('cleared_at'):
+                    row['cleared_at'] = datetime.utcnow().isoformat() + 'Z'
+                    found = True
+                rows.append(row)
+    except Exception as e:
+        logger.error(f"Error reading corrections file {csv_path}: {e}")
+        return False
+    if not found:
+        return True
+    try:
+        with open(csv_path, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+        return True
+    except Exception as e:
+        logger.error(f"Error writing corrections file {csv_path}: {e}")
+        return False

@@ -14,12 +14,10 @@ import { setAuthToken, setUnauthorizedHandler } from './services/api'
 import './App.css'
 
 function ProtectedRoute({ children }) {
+  const [isAuthenticated, setIsAuthenticated] = useState(false)
+  const [checkingAuth, setCheckingAuth] = useState(true)
   const navigate = useNavigate()
-  
-  // Check auth synchronously on first render to prevent children from mounting
-  const token = sessionStorage.getItem('authToken')
-  const [isAuthenticated, setIsAuthenticated] = useState(!!token)
-  
+
   useEffect(() => {
     // Set up unauthorized handler
     setUnauthorizedHandler(() => {
@@ -27,17 +25,22 @@ function ProtectedRoute({ children }) {
       navigate('/login')
     })
 
-    // Set token if we have one
+    // Check if we have a token
+    const token = sessionStorage.getItem('authToken')
     if (token) {
       setAuthToken(token)
       setIsAuthenticated(true)
     } else {
       setIsAuthenticated(false)
     }
-  }, [navigate, token])
+    setCheckingAuth(false)
+  }, [navigate])
 
-  // Redirect immediately if no token (synchronous check)
-  if (!token || !isAuthenticated) {
+  if (checkingAuth) {
+    return <div>Loading...</div>
+  }
+
+  if (!isAuthenticated) {
     return <Navigate to="/login" replace />
   }
 
@@ -64,23 +67,24 @@ function App() {
     <MediaCacheProvider>
       <div className="App">
         <Routes>
-        <Route path="/login" element={<Login onLogin={() => navigate('/')} />} />
-        <Route 
-          path="/" 
-          element={
-            <ProtectedRoute>
-              <LibraryBrowser />
-            </ProtectedRoute>
-          }
-        >
-          <Route path=":libraryId" element={<MediaGrid />} />
-          <Route path=":libraryId/folder/:folderId" element={<MediaGrid />} />
-          <Route path="media/:mediaId" element={<MediaDetail />} />
-        </Route>
-              <Route path="/admin" element={<ProtectedRoute><Admin /></ProtectedRoute>} />
-              <Route path="/logs" element={<ProtectedRoute><Logs /></ProtectedRoute>} />
-              <Route path="/mfa-setup" element={<ProtectedRoute><MFASetup /></ProtectedRoute>} />
-              <Route path="/upload" element={<ProtectedRoute><Upload /></ProtectedRoute>} />
+          <Route path="/login" element={<Login onLogin={() => navigate('/')} />} />
+          <Route
+            path="/"
+            element={
+              <ProtectedRoute>
+                <LibraryBrowser />
+              </ProtectedRoute>
+            }
+          >
+            <Route path="library/:libraryId" element={<MediaGrid />} />
+            <Route path="library/:libraryId/folder/:folderId" element={<MediaGrid />} />
+            <Route path="media/:mediaId" element={<MediaDetail />} />
+          </Route>
+          <Route path="/admin" element={<ProtectedRoute><Admin /></ProtectedRoute>} />
+          <Route path="/logs" element={<ProtectedRoute><Logs /></ProtectedRoute>} />
+          <Route path="/mfa-setup" element={<ProtectedRoute><MFASetup /></ProtectedRoute>} />
+          <Route path="/upload" element={<ProtectedRoute><Upload /></ProtectedRoute>} />
+          <Route path="/forgot-password" element={<ForgotPassword />} />
         </Routes>
       </div>
     </MediaCacheProvider>
@@ -88,4 +92,3 @@ function App() {
 }
 
 export default App
-

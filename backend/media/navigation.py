@@ -1,7 +1,7 @@
 """Media navigation utilities."""
 from typing import Optional, List, Dict, Any
 from backend.libraries.filesystem import scan_media_files
-from backend.media.metadata_reader import MetadataReader
+from backend.media.metadata_reader import read_effective_logical_metadata_batch
 
 
 class MediaNavigator:
@@ -11,40 +11,30 @@ class MediaNavigator:
     def get_media_list(root_path: str, relative_path: str = "", review_status_filter: str = 'unreviewed') -> List[Dict[str, Any]]:
         """Get list of media files with metadata."""
         media_files = scan_media_files(root_path, relative_path)
+        cache_root = None
+        try:
+            from flask import current_app
+            cfg = current_app.config.get('PHOTOMEDIT_CONFIG')
+            cache_root = cfg.thumbnail_cache_root if cfg else None
+        except Exception:
+            pass
+        effective = read_effective_logical_metadata_batch(
+            [mf['path'] for mf in media_files], cache_root
+        )
         media_list = []
-        
+
         for mf in media_files:
-            # Read metadata to check review status
-            metadata = MetadataReader.read_logical_metadata(mf['path'])
+            metadata = effective.get(mf['path']) or {}
             review_status = metadata.get('reviewStatus', 'unreviewed')
             
             # Apply filter
-            if review_status_filter == 'all':
-                # Show all images
+            if review_status_filter == 'all' or review_status == review_status_filter:
                 media_list.append({
                     'path': mf['path'],
                     'relativePath': mf['relativePath'],
                     'filename': mf['filename'],
                     'reviewStatus': review_status
                 })
-            elif review_status_filter == 'reviewed':
-                # Show only reviewed images
-                if review_status == 'reviewed':
-                    media_list.append({
-                        'path': mf['path'],
-                        'relativePath': mf['relativePath'],
-                        'filename': mf['filename'],
-                        'reviewStatus': review_status
-                    })
-            elif review_status_filter == 'unreviewed':
-                # Show all images that are NOT reviewed (including those without status)
-                if review_status != 'reviewed':
-                    media_list.append({
-                        'path': mf['path'],
-                        'relativePath': mf['relativePath'],
-                        'filename': mf['filename'],
-                        'reviewStatus': review_status
-                    })
         
         return media_list
     

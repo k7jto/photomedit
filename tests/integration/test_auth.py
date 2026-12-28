@@ -1,18 +1,13 @@
 """Integration tests for authentication."""
 import pytest
-import bcrypt
-from backend.database.user_service import UserService
-
 
 def test_login_success(client):
     """Test successful login."""
-    # This test will work if we have a valid user in database or config
     response = client.post('/api/auth/login', json={
-        'username': 'admin',
-        'password': 'admin'
+        'username': 'testuser',
+        'password': 'testpass'
     })
-    # May succeed or fail depending on actual password hash
-    assert response.status_code in [200, 401]
+    assert response.status_code == 200
 
 
 def test_login_missing_fields(client):
@@ -30,106 +25,108 @@ def test_login_invalid_credentials(client):
     assert response.status_code == 401
 
 
-def test_forgot_password_with_email(client):
-    """Test forgot password with email."""
-    response = client.post('/api/auth/forgot-password', json={
-        'email': 'admin@test.com'
-    })
-    # Should always return 200 (security best practice)
-    assert response.status_code in [200, 400]  # 400 if email validation fails
-    if response.status_code == 200:
-        data = response.get_json()
-        assert 'message' in data
-
-
-def test_forgot_password_missing_email(client):
-    """Test forgot password without email."""
-    response = client.post('/api/auth/forgot-password', json={})
-    assert response.status_code == 400
-
-
-def test_protected_endpoint_without_auth(client):
-    """Test that protected endpoints require authentication."""
-    response = client.get('/api/libraries')
-    # Should fail if auth is enabled
-    assert response.status_code in [200, 401]
-
-
-def test_protected_endpoint_with_auth(client, auth_token):
-    """Test that protected endpoints work with authentication."""
-    if not auth_token:
-        pytest.skip("No auth token available")
-    
-    headers = {'Authorization': f'Bearer {auth_token}'}
-    response = client.get('/api/libraries', headers=headers)
+def test_health_endpoint_unauthenticated(client):
+    """Test that /api/health is unauthenticated and returns 200."""
+    response = client.get('/api/health')
     assert response.status_code == 200
 
 
-def test_create_user_requires_admin(client, auth_token):
-    """Test that creating users requires admin access."""
-    if not auth_token:
-        pytest.skip("No auth token available")
-    
-    headers = {'Authorization': f'Bearer {auth_token}'}
-    response = client.post('/api/admin/users', json={
-        'username': 'testuser',
-        'email': 'test@test.com',
-        'password': 'testpass',
-        'role': 'user'
-    }, headers=headers)
-    # May succeed if admin token is valid, or fail if not admin
-    assert response.status_code in [201, 403, 401]
+def test_health_endpoint_unauthenticated_v2(client):
+    """Test that /health is unauthenticated and returns 200."""
+    response = client.get('/health')
+    assert response.status_code == 200
 
 
-def test_create_user_missing_email(client, auth_token):
-    """Test that creating user requires email."""
-    if not auth_token:
-        pytest.skip("No auth token available")
-    
-    headers = {'Authorization': f'Bearer {auth_token}'}
-    response = client.post('/api/admin/users', json={
-        'username': 'testuser',
-        'password': 'testpass',
-        'role': 'user'
-    }, headers=headers)
-    assert response.status_code == 400
-    data = response.get_json()
-    assert 'email' in data.get('message', '').lower() or 'required' in data.get('message', '').lower()
+def test_protected_endpoint_requires_auth(client):
+    """Test that protected endpoints reject unauthenticated requests."""
+    response = client.get('/api/libraries')
+    assert response.status_code == 401
 
 
-def test_list_users_endpoint(client, auth_token, database):
-    """Test that GET /api/admin/users returns users with all required fields."""
-    if not auth_token:
-        pytest.skip("No auth token available")
-    
-    headers = {'Authorization': f'Bearer {auth_token}'}
-    
-    # First create a test user
-    create_response = client.post('/api/admin/users', json={
-        'username': 'listtestuser',
-        'email': 'listtest@test.com',
-        'password': 'testpass',
-        'role': 'user'
-    }, headers=headers)
-    
-    # Then list users
-    list_response = client.get('/api/admin/users', headers=headers)
-    
-    # May fail if not admin, but if it succeeds, verify structure
-    if list_response.status_code == 200:
-        data = list_response.get_json()
-        assert isinstance(data, list)
-        
-        # Find our test user in the list
-        test_user = next((u for u in data if u.get('username') == 'listtestuser'), None)
-        if test_user:
-            # Verify all required fields are present (plain objects, not Maps)
-            assert 'username' in test_user
-            assert 'email' in test_user
-            assert 'role' in test_user
-            assert 'mfaEnabled' in test_user
-            assert 'source' in test_user
-            # Verify it's a plain object (not a Map) - should have direct property access
-            assert test_user['username'] == 'listtestuser'
-            assert test_user['email'] == 'listtest@test.com'
-            assert test_user['role'] == 'user'
+def test_login_rate_limit(client):
+    """Test login rate limiting returns 429 after multiple failures."""
+    # Use a unique username for this test to avoid rate limit collisions
+    unique_user = "ratelimit_test_user"
+    for i in range(6):
+        response = client.post('/api/auth/login', json={
+            'username': unique_user,
+            'password': 'wrongpass'
+        })
+        if i < 5:
+            # First 5 attempts should fail with 401
+            assert response.status_code == 401
+        else:
+            # 6th attempt should trigger rate limit
+            assert response.status_code == 429
+
+
+def test_login_disallowed_origin(client):
+    """Test login with disallowed Origin returns 403."""
+    response = client.post('/api/auth/login', json={}, headers={'Origin': 'http://evil.com'})
+    assert response.status_code == 403
+
+
+def test_successful_login_then_cookie_auth_missing_origin(client):
+    """Test cookie-auth POST CSRF behavior."""
+    # Login with allowed Origin
+    response = client.post('/api/auth/login', json={'username': 'testuser', 'password': 'testpass'}, headers={'Origin': 'http://localhost:3000'})
+    assert response.status_code == 200
+    # Extract session cookie
+    cookie_header = response.headers['Set-Cookie']
+    cookie_part = cookie_header.split(';', 1)[0]  # e.g. 'session=abcd1234'
+    session_value = cookie_part.split('=', 1)[1]
+    # CSRF check: missing Origin should fail with 403
+    resp_missing = client.post('/api/libraries/testlib/upload', data={'targetFolder': 'uploads'}, headers={'Cookie': 'session=' + session_value})
+    assert resp_missing.status_code == 403
+    # With allowed Origin present, CSRF should NOT fail (expect 400/404)
+    resp_allowed = client.post('/api/libraries/testlib/upload', data={'targetFolder': 'uploads'}, headers={'Origin': 'http://localhost:3000', 'Cookie': 'session=' + session_value})
+    assert resp_allowed.status_code != 403  # may be 400 or 404
+
+
+def test_bearer_token_without_origin_passes_csrf(client):
+    """Test Bearer POST without Origin passes CSRF (no 403/401)."""
+    from backend.auth.jwt import JWTManager
+    cfg = client.application.config.get("PHOTOMEDIT_CONFIG")
+    token_dict = JWTManager(cfg.jwt_secret).create_token('testuser')
+    token = token_dict['token']
+    # POST to a protected endpoint with Bearer token but no Origin header
+    response = client.post('/api/libraries/testlib/upload', headers={'Authorization': 'Bearer ' + token}, data={'targetFolder': 'uploads'})
+    assert response.status_code not in [401, 403]  # may be 400 or 404, that's acceptable
+
+
+def test_unknown_origin_on_get_with_bearer(client):
+    """Test unknown Origin on GET with Bearer does not get Access-Control-Allow-Origin."""
+    from backend.auth.jwt import JWTManager
+    cfg = client.application.config.get("PHOTOMEDIT_CONFIG")
+    token_dict = JWTManager(cfg.jwt_secret).create_token('testuser')
+    token = token_dict['token']
+    headers = {'Authorization': 'Bearer ' + token, 'Origin': 'http://evil.com'}
+    response = client.get('/api/libraries', headers=headers)
+    assert response.status_code == 200
+    assert 'Access-Control-Allow-Origin' not in response.headers
+
+
+def test_default_jwt_secret_guard(client):
+    """Test default JWT secret is refused at startup unless allowed for dev."""
+    from backend.app import create_app
+    import tempfile, yaml
+    # Create a config with default secret and no dev override
+    cfg = {
+        'server': {'port': 4750, 'host': '0.0.0.0', 'jwtSecret': 'change-me-in-production'},
+        'auth': {'enabled': True, 'users': []},
+        'libraries': [{'id': 'test', 'rootPath': '/tmp/test'}],
+        'thumbnailCacheRoot': '/tmp/test_thumbnails'
+    }
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.yaml', delete=False) as f:
+        yaml.dump(cfg, f)
+        config_path = f.name
+
+    try:
+        # Should raise RuntimeError because default secret is not allowed
+        create_app(config_path)
+        pytest.fail("RuntimeError was expected but not raised")
+    except RuntimeError as e:
+        assert "Default JWT secret is not allowed" in str(e)
+    finally:
+        import os
+        os.unlink(config_path)

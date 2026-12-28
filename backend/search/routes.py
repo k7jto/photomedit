@@ -2,7 +2,7 @@
 from flask import Blueprint, request, jsonify, current_app
 from backend.config.loader import Config
 from backend.libraries.filesystem import scan_media_files
-from backend.media.metadata_reader import MetadataReader
+from backend.media.metadata_reader import read_effective_logical_metadata_batch
 from backend.media.preview_generator import PreviewGenerator
 from backend.security.sanitizer import PathSanitizer
 from backend.validation.schemas import SearchQuery
@@ -42,11 +42,14 @@ def search():
     # Generate preview generator
     preview_gen = PreviewGenerator(config.thumbnail_cache_root)
     
+    effective = read_effective_logical_metadata_batch(
+        [mf['path'] for mf in media_files], config.thumbnail_cache_root
+    )
+
     # Filter results
     results = []
     for mf in media_files:
-        # Read metadata
-        metadata = MetadataReader.read_logical_metadata(mf['path'])
+        metadata = effective.get(mf['path']) or {}
         
         # Apply filters
         if query.reviewStatus != 'all':
